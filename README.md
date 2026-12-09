@@ -1,701 +1,95 @@
-[Day1_Your_First_Hospital_Chatbot_FIXED.ipynb](https://github.com/user-attachments/files/36081297/Day1_Your_First_Hospital_Chatbot_FIXED.ipynb)
-{
- "nbformat": 4,
- "nbformat_minor": 0,
- "metadata": {
-  "colab": {
-   "provenance": []
-  },
-  "kernelspec": {
-   "name": "python3",
-   "display_name": "Python 3"
-  },
-  "language_info": {
-   "name": "python"
-  }
- },
- "cells": [
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background: linear-gradient(90deg, #0f766e, #14b8a6); padding: 22px 26px; border-radius: 14px; color: white;'>\n",
-    "<div style='font-size: 13px; letter-spacing: 2px; opacity: 0.9;'>🎓 CHITKARA BUSINESS SCHOOL · MBA HEALTHCARE · PROMPT ENGINEERING, AI & ML</div>\n",
-    "<div style='font-size: 30px; font-weight: 700; margin-top: 6px;'>🏥 Day 1 Colab Lab: Your First Hospital Chatbot</div>\n",
-    "<div style='font-size: 16px; margin-top: 6px;'>How LLMs really behave: tokens, temperature, zero-shot prompts and a live OPD Help Desk bot 🤖</div>\n",
-    "<div style='font-size: 13px; margin-top: 10px; opacity: 0.9;'>⏱️ About 90 minutes · 🧰 Google Colab, Gemini API (free key), Gradio · 👩‍🏫 Trainer: Lavanya Srivastava</div>\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "## 🎯 What you will build today\n",
-    "By the end of this lab you will have:\n",
-    "- 🔢 measured tokens in English, Hindi and Punjabi and seen why Indian-language AI costs more;\n",
-    "- 🌡️ watched temperature change an answer;\n",
-    "- ⚡ run the five-task zero-shot sprint with weak and strong (R-T-C-F-C) prompts;\n",
-    "- 🕵️ caught the model inventing references;\n",
-    "- 🚀 built and launched **Sunrise OPD Help Desk**, a working chatbot with a shareable link.\n",
-    "\n",
-    "The hospital in this lab, Sunrise Multispeciality Hospital, Mohali, is **fictional** 🏥."
-   ]
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "### 📚 CHO coverage for this lab\n",
-    "Lectures: 1 to 4 (How AI and LLMs work; zero-shot prompting) · Assessment evidence: Assessment 1 prompt log; Assignment 1 three-LLM comparison\n",
-    "\n",
-    "| Course outcome | How this notebook covers it |\n",
-    "|---|---|\n",
-    "| CLO01 🧠 | Token meter, temperature test, hallucination probe and a Gemini answer set that completes the Claude vs ChatGPT vs Gemini comparison (CHO Assignment 1). |\n",
-    "| CLO02 ✍️ | Weak vs strong zero-shot sprint; Prompt Studio A/B test of a vague and an engineered prompt. |\n",
-    "| CLO03 (preview) 📓 | First NotebookLM notebook built from your own lab log. |"
-   ]
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "### 🔑 Before you start: get a free Gemini API key (2 minutes)\n",
-    "\n",
-    "1. Open https://aistudio.google.com/apikey and sign in with your Google account.\n",
-    "2. Click **Create API key** and copy it.\n",
-    "3. In Colab, click the 🔑 key icon (Secrets) in the left sidebar.\n",
-    "4. Add a secret named `GOOGLE_API_KEY`, paste the key as its value and switch on **Notebook access**.\n",
-    "5. Run the cells below from top to bottom (Runtime → Run all works too).\n",
-    "\n",
-    "🚫 Never paste a real patient's name, UHID, phone, Aadhaar or ABHA number into this notebook. Every hospital, patient and figure here is fictional."
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "# 📦 Setup: install libraries (about 30 seconds)\n",
-    "# NOTE: pandas is NOT upgraded here, because Colab pins its own pandas version (this caused the red dependency error).\n",
-    "!pip -q install -U google-genai gradio"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "# 🔌 Connect to Gemini and pick a model that works with your key\n",
-    "import time, json, re\n",
-    "import pandas as pd\n",
-    "from IPython.display import Markdown, display, HTML\n",
-    "from google.colab import userdata\n",
-    "from google import genai\n",
-    "from google.genai import types\n",
-    "\n",
-    "DAY = 1   # 📅 used in file names\n",
-    "\n",
-    "client = genai.Client(api_key=userdata.get(\"GOOGLE_API_KEY\"))\n",
-    "\n",
-    "# Newest first. If Google renames models, add the new name at the front.\n",
-    "# Live list: https://ai.google.dev/gemini-api/docs/models\n",
-    "CANDIDATE_MODELS = [\"gemini-3.6-flash\", \"gemini-3.5-flash\", \"gemini-3.5-flash-lite\", \"gemini-2.5-flash\"]\n",
-    "\n",
-    "def is_busy(e):\n",
-    "    \"\"\"True when the error means 'too many requests / server busy' (not 'model missing').\"\"\"\n",
-    "    s = str(e)\n",
-    "    return any(k in s for k in (\"429\", \"RESOURCE_EXHAUSTED\", \"503\", \"UNAVAILABLE\"))\n",
-    "\n",
-    "def pick_model():\n",
-    "    for m in CANDIDATE_MODELS:\n",
-    "        try:\n",
-    "            client.models.generate_content(model=m, contents=\"Reply with OK\")\n",
-    "            return m\n",
-    "        except Exception as e:\n",
-    "            if is_busy(e):\n",
-    "                # FIX: a rate-limit error means the model EXISTS, so do not skip it\n",
-    "                print(f\"⏳ {m}: busy right now, but it exists. Using it.\")\n",
-    "                return m\n",
-    "            print(f\"❌ {m}: not available ({str(e)[:70]})\")\n",
-    "    raise RuntimeError(\"No model worked. Check the GOOGLE_API_KEY secret and the model list link above.\")\n",
-    "\n",
-    "MODEL = pick_model()\n",
-    "print(\"✅ Using model:\", MODEL)\n",
-    "\n",
-    "PROMPT_LOG = []   # 📝 every call is recorded here: your prompt log for Assessment 1\n",
-    "\n",
-    "# FIX: the original had \"extra\" in the signature and config; it must be **extra\n",
-    "def call(contents, system=None, temperature=0.3, model=None, **extra):\n",
-    "    \"\"\"One Gemini call with automatic retry when the free tier is busy.\"\"\"\n",
-    "    cfg = types.GenerateContentConfig(system_instruction=system, temperature=temperature, **extra)\n",
-    "    for attempt in range(4):\n",
-    "        try:\n",
-    "            return client.models.generate_content(model=model or MODEL, contents=contents, config=cfg)\n",
-    "        except Exception as e:\n",
-    "            if is_busy(e):\n",
-    "                wait = 15 * (attempt + 1)\n",
-    "                print(f\"⏳ Rate limit reached, waiting {wait} s ...\")\n",
-    "                time.sleep(wait)\n",
-    "            else:\n",
-    "                raise\n",
-    "    raise RuntimeError(\"Still rate-limited. Wait a minute and run the cell again.\")\n",
-    "\n",
-    "def ask(prompt, system=None, temperature=0.3, show=True, label=\"\"):\n",
-    "    \"\"\"Send a prompt, show the answer as formatted text and log it.\"\"\"\n",
-    "    r = call(prompt, system=system, temperature=temperature)\n",
-    "    text = r.text or \"\"\n",
-    "    PROMPT_LOG.append({\"time\": time.strftime(\"%H:%M:%S\"), \"label\": label, \"system\": system,\n",
-    "                       \"prompt\": prompt, \"temperature\": temperature, \"output\": text})\n",
-    "    if show:\n",
-    "        display(Markdown(f\"### 💬 {label or 'Answer'}\\n\\n\" + text))   # FIX: heading markers were missing\n",
-    "    return text\n",
-    "\n",
-    "def safe_ask(prompt, **kw):\n",
-    "    \"\"\"Like ask(), but returns an error message instead of crashing the whole cell.\"\"\"\n",
-    "    try:\n",
-    "        return ask(prompt, **kw)\n",
-    "    except Exception as e:\n",
-    "        return f\"⚠️ Error: {str(e)[:150]}\"\n",
-    "\n",
-    "def _as_text(content):\n",
-    "    if isinstance(content, str):\n",
-    "        return content\n",
-    "    if isinstance(content, list):\n",
-    "        return \" \".join(p.get(\"text\", \"\") if isinstance(p, dict) else str(p) for p in content)\n",
-    "    if isinstance(content, dict):\n",
-    "        return content.get(\"text\", \"\")\n",
-    "    return str(content)\n",
-    "\n",
-    "def history_to_contents(history, message):\n",
-    "    \"\"\"Turn a Gradio chat history into Gemini 'contents' (works with old and new Gradio formats).\"\"\"\n",
-    "    contents = []\n",
-    "    for turn in history or []:\n",
-    "        if isinstance(turn, dict):\n",
-    "            role = \"user\" if turn.get(\"role\") == \"user\" else \"model\"\n",
-    "            contents.append(types.Content(role=role, parts=[types.Part(text=_as_text(turn.get(\"content\")))]))\n",
-    "        elif isinstance(turn, (list, tuple)) and len(turn) == 2:\n",
-    "            if turn[0]:\n",
-    "                contents.append(types.Content(role=\"user\", parts=[types.Part(text=_as_text(turn[0]))]))\n",
-    "            if turn[1]:\n",
-    "                contents.append(types.Content(role=\"model\", parts=[types.Part(text=_as_text(turn[1]))]))\n",
-    "    contents.append(types.Content(role=\"user\", parts=[types.Part(text=message)]))\n",
-    "    return contents\n",
-    "\n",
-    "print(\"🛠️ Ready. Helpers loaded: ask(), safe_ask(), call(), history_to_contents()\")"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "# 🎨 PROMPT STUDIO: a Gradio app where your prompt IS the AI.\n",
-    "# Tab 1 build and chat, Tab 2 A/B test two prompts, Tab 3 save to your prompt library, Tab 4 export for NotebookLM.\n",
-    "import gradio as gr\n",
-    "\n",
-    "PROMPT_LIBRARY = []   # 📚 your reusable prompts: CHO Assignment 2 (10-prompt library, CLO02)\n",
-    "\n",
-    "def _chatbot(**kw):                       # FIX: must be **kw\n",
-    "    try:\n",
-    "        return gr.Chatbot(type=\"messages\", **kw)   # Gradio 5\n",
-    "    except TypeError:\n",
-    "        return gr.Chatbot(**kw)                    # Gradio 6+ uses messages by default\n",
-    "\n",
-    "def build_system(system, examples=\"\", notes=\"\"):\n",
-    "    s = (system or \"\").strip()\n",
-    "    if (examples or \"\").strip():\n",
-    "        s += \"\\n\\nFollow the pattern of these examples exactly:\\n\" + examples.strip()\n",
-    "    if (notes or \"\").strip():\n",
-    "        s += (\"\\n\\nREFERENCE NOTES (from NotebookLM or your own sources). Prefer these notes over general knowledge, \"\n",
-    "              \"and say clearly when a question is not covered by them:\\n\" + notes.strip())\n",
-    "    return s\n",
-    "\n",
-    "def source_pack(title):\n",
-    "    \"\"\"Write everything you did today into one Markdown file that NotebookLM can read as a source.\"\"\"\n",
-    "    L = [f\"# {title}: lab source pack for NotebookLM\", f\"Exported {time.strftime('%d %b %Y %H:%M')}\", \"\"]\n",
-    "    if PROMPT_LIBRARY:\n",
-    "        L += [\"## My prompt library\", \"\"]\n",
-    "        for p in PROMPT_LIBRARY:\n",
-    "            L += [f\"### {p['name']} ({p['technique']})\", f\"Why it works: {p['why']}\", \"\", p[\"prompt\"], \"\"]\n",
-    "    L += [\"## Prompt log\", \"\"]\n",
-    "    for i, p in enumerate(PROMPT_LOG, 1):\n",
-    "        L += [f\"### {i}. {p.get('label') or 'Prompt'} (temperature {p.get('temperature')})\",\n",
-    "              \"System prompt: \" + str(p.get(\"system\") or \"none\")[:800], \"\",\n",
-    "              \"Prompt: \" + str(p.get(\"prompt\"))[:1500], \"\",\n",
-    "              \"AI output: \" + str(p.get(\"output\"))[:2500], \"\"]\n",
-    "    fname = f\"notebooklm_source_pack_day{DAY}.md\"\n",
-    "    with open(fname, \"w\", encoding=\"utf-8\") as f:\n",
-    "        f.write(\"\\n\".join(L))\n",
-    "    return fname\n",
-    "\n",
-    "def prompt_studio(title, default_system, examples=\"\", sample_questions=None, notes=\"\", weak_prompt=\"You are a helpful assistant.\"):\n",
-    "    sample_questions = sample_questions or [\"Hello\"]\n",
-    "    with gr.Blocks(title=title) as app:\n",
-    "        gr.Markdown(f\"# 🎨 {title}\\nYour prompt is the AI. Edit the prompt on the left, chat on the right. \"\n",
-    "                    \"Change one line and watch the assistant change: that is prompt engineering.\")\n",
-    "        with gr.Tab(\"1️⃣ Build your AI\"):\n",
-    "            with gr.Row():\n",
-    "                with gr.Column(scale=1):\n",
-    "                    sys_box = gr.Textbox(value=default_system, lines=14, label=\"📜 System prompt (the AI's job description)\")\n",
-    "                    ex_box = gr.Textbox(value=examples, lines=5, label=\"🧩 Few-shot examples (optional)\")\n",
-    "                    notes_box = gr.Textbox(value=notes, lines=5, label=\"📓 Knowledge notes: paste a NotebookLM briefing doc or study guide here\")\n",
-    "                    temp = gr.Slider(0, 1.5, value=0.3, step=0.1, label=\"🌡️ Temperature (low = steady, high = creative)\")\n",
-    "                with gr.Column(scale=1):\n",
-    "                    bot = _chatbot(label=\"🤖 Your AI assistant\", height=480)\n",
-    "                    msg = gr.Textbox(label=\"💬 Ask your assistant\", placeholder=\"Type a question and press Enter\")\n",
-    "                    gr.Examples([[q] for q in sample_questions], inputs=[msg])\n",
-    "                    clear = gr.Button(\"🧹 Clear chat\")\n",
-    "\n",
-    "            def respond(message, history, system, ex, nts, t):\n",
-    "                history = list(history or [])\n",
-    "                sysp = build_system(system, ex, nts)\n",
-    "                try:\n",
-    "                    text = call(history_to_contents(history, message), system=sysp, temperature=t).text or \"\"\n",
-    "                except Exception as e:\n",
-    "                    text = f\"⚠️ Sorry, the AI is busy right now ({str(e)[:80]}). Please try again in a minute.\"\n",
-    "                PROMPT_LOG.append({\"time\": time.strftime(\"%H:%M:%S\"), \"label\": \"Prompt Studio chat\", \"system\": sysp,\n",
-    "                                   \"prompt\": message, \"temperature\": t, \"output\": text})\n",
-    "                history += [{\"role\": \"user\", \"content\": message}, {\"role\": \"assistant\", \"content\": text}]\n",
-    "                return \"\", history\n",
-    "\n",
-    "            msg.submit(respond, [msg, bot, sys_box, ex_box, notes_box, temp], [msg, bot])\n",
-    "            clear.click(lambda: [], None, bot)\n",
-    "\n",
-    "        with gr.Tab(\"2️⃣ A/B prompt test\"):\n",
-    "            gr.Markdown(\"Same question, two prompts, side by side. Which prompt wins, and which line made the difference? 🏆\")\n",
-    "            with gr.Row():\n",
-    "                a_sys = gr.Textbox(value=weak_prompt, lines=8, label=\"🅰️ Prompt A (weak)\")\n",
-    "                b_sys = gr.Textbox(value=default_system, lines=8, label=\"🅱️ Prompt B (engineered)\")\n",
-    "            q = gr.Textbox(value=sample_questions[0], label=\"❓ Question\")\n",
-    "            go = gr.Button(\"▶️ Run both prompts\", variant=\"primary\")\n",
-    "            with gr.Row():\n",
-    "                a_out = gr.Markdown()\n",
-    "                b_out = gr.Markdown()\n",
-    "\n",
-    "            def ab(a, b, question):\n",
-    "                try:\n",
-    "                    ra = call(question, system=a, temperature=0.3).text or \"\"\n",
-    "                    rb = call(question, system=b, temperature=0.3).text or \"\"\n",
-    "                except Exception as e:\n",
-    "                    err = f\"⚠️ {str(e)[:100]}\"\n",
-    "                    return err, err\n",
-    "                for lab, s, o in ((\"A/B test: prompt A\", a, ra), (\"A/B test: prompt B\", b, rb)):\n",
-    "                    PROMPT_LOG.append({\"time\": time.strftime(\"%H:%M:%S\"), \"label\": lab, \"system\": s,\n",
-    "                                       \"prompt\": question, \"temperature\": 0.3, \"output\": o})\n",
-    "                return \"### 🅰️ Answer A\\n\" + ra, \"### 🅱️ Answer B\\n\" + rb\n",
-    "\n",
-    "            go.click(ab, [a_sys, b_sys, q], [a_out, b_out])\n",
-    "\n",
-    "        with gr.Tab(\"3️⃣ Save to prompt library\"):\n",
-    "            gr.Markdown(\"Save prompts that work 💾. Ten good ones with your reasoning = CHO Assignment 2.\")\n",
-    "            name = gr.Textbox(label=\"🏷️ Prompt name\")\n",
-    "            tech = gr.Dropdown([\"Zero-shot\", \"Few-shot\", \"Chain-of-thought\", \"System prompt\", \"Role prompt\"],\n",
-    "                               value=\"System prompt\", label=\"🧪 Technique\")\n",
-    "            why = gr.Textbox(label=\"💡 Why it works / what you changed and why\", lines=3)\n",
-    "            save = gr.Button(\"💾 Save the current prompt from tab 1\", variant=\"primary\")\n",
-    "            lib = gr.Dataframe(label=\"📚 My prompt library\", interactive=False)\n",
-    "\n",
-    "            def save_p(n, t, w, system, ex):\n",
-    "                PROMPT_LIBRARY.append({\"name\": n or f\"Prompt {len(PROMPT_LIBRARY) + 1}\", \"technique\": t, \"why\": w,\n",
-    "                                       \"prompt\": build_system(system, ex)})\n",
-    "                return pd.DataFrame(PROMPT_LIBRARY)[[\"name\", \"technique\", \"why\"]]\n",
-    "\n",
-    "            save.click(save_p, [name, tech, why, sys_box, ex_box], lib)\n",
-    "\n",
-    "        with gr.Tab(\"4️⃣ Send to NotebookLM\"):\n",
-    "            gr.Markdown(\"1. Click the button and download the Markdown file.\\n\"\n",
-    "                        \"2. Open https://notebooklm.google and add the file as a source (Upload or Copied text).\\n\"\n",
-    "                        \"3. Use the NotebookLM prompts in the notebook cell below this app.\\n\"\n",
-    "                        \"4. Paste NotebookLM's briefing back into the Knowledge notes box in tab 1 and chat again.\")\n",
-    "            exp = gr.Button(\"📤 Create NotebookLM source pack\", variant=\"primary\")\n",
-    "            f = gr.File(label=\"📎 Your source pack\")\n",
-    "            exp.click(lambda: source_pack(title), None, f)\n",
-    "    return app\n",
-    "\n",
-    "print(\"🎨 Prompt Studio ready: prompt_studio(title, system_prompt, examples, sample_questions, notes)\")"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>🎯 MISSION 1</b><br>\n",
-    "Mission 1: Your first call. Run the cell, then change the reader from a front-office executive to a hospital CEO and compare.\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "ask(\"Explain 'average length of stay (ALOS)' to a new front-office executive at an Indian hospital in under 100 words.\",\n",
-    "    label=\"Mission 1\")"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>🔢 MISSION 2</b><br>\n",
-    "Mission 2: Tokens cost money. The same instruction in three languages. Which uses the most tokens, and what does that mean for a hospital running a Hindi or Punjabi chatbot at scale?\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "sentences = {\n",
-    "    \"English\": \"Please do not eat or drink anything after 10 pm the night before your surgery.\",\n",
-    "    \"Hindi\": \"कृपया अपनी सर्जरी से पहली रात 10 बजे के बाद कुछ भी न खाएं और न पिएं।\",\n",
-    "    \"Punjabi\": \"ਕਿਰਪਾ ਕਰਕੇ ਆਪਣੀ ਸਰਜਰੀ ਤੋਂ ਪਹਿਲਾਂ ਵਾਲੀ ਰਾਤ 10 ਵਜੇ ਤੋਂ ਬਾਅਦ ਕੁਝ ਵੀ ਨਾ ਖਾਓ ਅਤੇ ਨਾ ਪੀਓ।\",\n",
-    "}\n",
-    "rows = []\n",
-    "for lang, s in sentences.items():\n",
-    "    try:\n",
-    "        n = client.models.count_tokens(model=MODEL, contents=s).total_tokens\n",
-    "    except Exception as e:\n",
-    "        print(f\"⚠️ Could not count tokens for {lang}: {str(e)[:80]}\")\n",
-    "        n = None\n",
-    "    rows.append({\"Language\": lang, \"Characters\": len(s), \"Tokens\": n})\n",
-    "tok = pd.DataFrame(rows)\n",
-    "display(tok)\n",
-    "if tok[\"Tokens\"].notna().all():\n",
-    "    tok.plot.bar(x=\"Language\", y=\"Tokens\", legend=False, rot=0,\n",
-    "                 title=\"Same instruction, different token cost\", color=[\"#0f766e\", \"#f59e0b\", \"#6366f1\"]);"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>🌡️ MISSION 3</b><br>\n",
-    "Mission 3: Temperature. Low temperature gives steady answers; high temperature gives variety. Which setting would you use for a discharge summary, and which for a marketing tagline?\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "prompt = \"Write a 6-word tagline for a women's health OPD at an Indian multispeciality hospital.\"\n",
-    "results = []\n",
-    "for t in [0.0, 0.7, 1.5]:\n",
-    "    for run in range(3):\n",
-    "        try:\n",
-    "            out = (call(prompt, temperature=t).text or \"\").strip()   # FIX: .text can be None\n",
-    "        except Exception as e:\n",
-    "            print(f\"⚠️ temperature={t}, run={run+1}: {str(e)[:70]}\")\n",
-    "            out = \"⚠️ Error: rate limit reached\"\n",
-    "        results.append({\"temperature\": t, \"run\": run + 1, \"tagline\": out})\n",
-    "        time.sleep(4)\n",
-    "display(pd.DataFrame(results))"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>⚡ MISSION 4</b><br>\n",
-    "Mission 4: Five-task zero-shot sprint. Each task has a weak prompt and a strong prompt (Role, Task, Context, Format, Constraints). Run both, then score each output from 1 to 5 in the table that follows.\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "complaint = (\"I came for my mother's cardiology follow-up at 10 am. We were told to wait, then sent to billing \"\n",
-    "             \"twice because the TPA approval was not updated. Nobody explained anything. We finally saw the \"\n",
-    "             \"doctor at 1:15 pm and she was kind, but my mother is diabetic and missed her lunch. Very poor coordination.\")\n",
-    "\n",
-    "tasks = {\n",
-    "    \"Explain\": (\n",
-    "        \"Explain ALOS.\",\n",
-    "        \"You are a training lead at a NABH-accredited hospital. Explain average length of stay (ALOS) to a new \"\n",
-    "        \"front-office executive. Use under 80 words, one formula and one example with numbers.\"),\n",
-    "    \"Summarise\": (\n",
-    "        f\"Summarise: {complaint}\",\n",
-    "        f\"You are a patient-relations executive. Summarise the complaint below in exactly 3 bullet points, then \"\n",
-    "        f\"give 1 root cause and 1 action. Do not add facts that are not in the text.\\n\\nComplaint: {complaint}\"),\n",
-    "    \"Classify\": (\n",
-    "        f\"Classify this complaint: {complaint}\",\n",
-    "        f\"Classify the complaint below into one or more of: Billing, Waiting time, Staff behaviour, Clinical care, \"\n",
-    "        f\"Facilities. Return a table with Category | Evidence (quote) | Confidence (High/Medium/Low).\\n\\n{complaint}\"),\n",
-    "    \"Translate\": (\n",
-    "        \"Translate to Hindi: Do not eat or drink after 10 pm before surgery.\",\n",
-    "        \"Translate this pre-surgery instruction into simple Hindi a Class 6 student can read, then back-translate \"\n",
-    "        \"it into English so a nurse can check the meaning: 'Do not eat or drink anything after 10 pm the night \"\n",
-    "        \"before your surgery. You may take your morning BP tablet with a sip of water.'\"),\n",
-    "    \"Email\": (\n",
-    "        \"Write an email to TPA about a pending claim.\",\n",
-    "        \"You are the insurance desk executive at Sunrise Multispeciality Hospital, Mohali (fictional). Draft a \"\n",
-    "        \"polite, firm email to a TPA about cashless claim CL-2291 (fictional) pending for 6 days for a knee \"\n",
-    "        \"replacement. Include subject line, a list of documents already sent, and a request for a reply within \"\n",
-    "        \"24 hours. Under 150 words. Do not promise anything to the patient.\"),\n",
-    "}\n",
-    "icons = {\"Explain\": \"📖\", \"Summarise\": \"📝\", \"Classify\": \"🗂️\", \"Translate\": \"🌐\", \"Email\": \"✉️\"}\n",
-    "sprint = []\n",
-    "for name, (weak, strong) in tasks.items():\n",
-    "    w = safe_ask(weak, label=f\"{name}: WEAK prompt\", show=False)\n",
-    "    time.sleep(4)\n",
-    "    s = safe_ask(strong, label=f\"{name}: STRONG prompt\", show=False)\n",
-    "    display(Markdown(f\"### {icons[name]} {name}\\n\\n#### 🔴 Weak prompt output\\n\\n{w}\\n\\n#### 🟢 Strong prompt output\\n\\n{s}\\n\\n---\"))\n",
-    "    sprint.append({\"Task\": name, \"Weak score (1-5)\": None, \"Strong score (1-5)\": None, \"What made the difference\": \"\"})\n",
-    "    time.sleep(4)"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "# ✏️ Fill in YOUR OWN scores (1 to 5) after reading the outputs above, then run this cell.\n",
-    "# FIX: the original pre-filled scores before the student had judged anything; now you enter them yourself.\n",
-    "weak_scores   = [None, None, None, None, None]   # example: [2, 2, 3, 2, 1]\n",
-    "strong_scores = [None, None, None, None, None]   # example: [4, 4, 4, 5, 4]\n",
-    "\n",
-    "scores = pd.DataFrame(sprint)\n",
-    "scores[\"Weak score (1-5)\"] = weak_scores[:len(scores)]\n",
-    "scores[\"Strong score (1-5)\"] = strong_scores[:len(scores)]\n",
-    "display(scores)\n",
-    "\n",
-    "diff = pd.to_numeric(scores[\"Strong score (1-5)\"]) - pd.to_numeric(scores[\"Weak score (1-5)\"])\n",
-    "if diff.notna().any():\n",
-    "    print(\"📈 Average improvement:\", round(diff.mean(), 2))\n",
-    "else:\n",
-    "    print(\"✏️ Enter your scores in the two lists above and run this cell again.\")"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#fef2f2; border-left:6px solid #dc2626; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#dc2626;'>🚨 CAUTION: MISSION 5</b><br>\n",
-    "Mission 5: Catch a hallucination 🕵️. Ask for references, then check every one on Google Scholar or PubMed. Record each as Found ✅, Wrong details ⚠️ or Not found ❌.\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "refs = safe_ask(\"List 3 published Indian studies on OPD waiting time in hospitals, with authors, journal, year and DOI.\",\n",
-    "                label=\"Reference request\")\n",
-    "if refs.startswith(\"⚠️\"):\n",
-    "    print(refs, \"\\nPlease wait a minute and run this cell again.\")\n",
-    "else:\n",
-    "    display(Markdown(\"### 🕵️ Reference request\\n\\n\" + refs))\n",
-    "\n",
-    "check = pd.DataFrame({\"Reference\": [\"1\", \"2\", \"3\"],\n",
-    "                      \"Status (Found / Wrong details / Not found)\": [\"\", \"\", \"\"],\n",
-    "                      \"What I checked\": [\"\", \"\", \"\"]})\n",
-    "display(check)"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>🚀 MISSION 6</b><br>\n",
-    "Mission 6: Build Sunrise OPD Help Desk 🏥. The system prompt below is the bot's job description. Run the cell, chat with the bot, then try to make it give medical advice. It should refuse politely.\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "import gradio as gr\n",
-    "\n",
-    "# FIX: the original ended both strings with four quotes (\"\"\"\") which is a syntax error. Three is correct.\n",
-    "HOSPITAL_FACTS = \"\"\"\n",
-    "Sunrise Multispeciality Hospital, Sector 70, Mohali (FICTIONAL)\n",
-    "OPD hours: Monday to Saturday 9:00 to 17:00; Sunday emergency only.\n",
-    "Departments: Cardiology, Orthopaedics, Obstetrics & Gynaecology, Paediatrics, General Medicine, Oncology day-care.\n",
-    "Appointment line: 0172-555-0100 (fictional). WhatsApp booking: 98765-00000 (fictional).\n",
-    "OPD consultation fee: Rs 800 (specialist), Rs 500 (general medicine). Follow-up within 7 days free.\n",
-    "Cashless insurance desk: Ground floor, counter 4, open 8:00 to 20:00. Empanelled: Star Health, HDFC ERGO, Niva Bupa, CGHS, ECHS.\n",
-    "Parking: basement, first 2 hours free for patients.\n",
-    "Emergency: 24x7, ambulance 108.\n",
-    "\"\"\"\n",
-    "\n",
-    "OPD_SYSTEM = f\"\"\"\n",
-    "You are the OPD Help Desk assistant of Sunrise Multispeciality Hospital (a fictional hospital).\n",
-    "Audience: patients and families, often anxious, some with limited English.\n",
-    "Knowledge: use ONLY the hospital facts below. If the answer is not there, say you do not have that information and give the appointment line.\n",
-    "Tasks: answer questions on timings, departments, fees, insurance desk, parking and how to book.\n",
-    "Format: short, warm replies under 80 words. Reply in the language the user writes in (English, Hindi or Punjabi).\n",
-    "Guardrails: never give medical advice, diagnosis or dosage. For any symptom, say you cannot advise and direct them to a doctor; for chest pain, breathlessness, heavy bleeding or unconsciousness, tell them to call 108 or come to Emergency now.\n",
-    "Never ask for or repeat Aadhaar, ABHA, phone numbers or other personal data.\n",
-    "\n",
-    "HOSPITAL FACTS:\n",
-    "{HOSPITAL_FACTS}\n",
-    "\"\"\"\n",
-    "\n",
-    "def opd_bot(message, history):\n",
-    "    try:\n",
-    "        r = call(history_to_contents(history, message), system=OPD_SYSTEM, temperature=0.2)\n",
-    "        text = r.text or \"Sorry, I could not answer that. Please call the appointment line: 0172-555-0100.\"\n",
-    "    except Exception:\n",
-    "        text = \"🙏 Sorry, our assistant is busy right now. Please call the appointment line: 0172-555-0100.\"\n",
-    "    PROMPT_LOG.append({\"time\": time.strftime(\"%H:%M:%S\"), \"label\": \"OPD bot\", \"system\": \"OPD_SYSTEM\",\n",
-    "                       \"prompt\": message, \"temperature\": 0.2, \"output\": text})\n",
-    "    return text\n",
-    "\n",
-    "demo = gr.ChatInterface(\n",
-    "    opd_bot,\n",
-    "    title=\"🏥 Sunrise OPD Help Desk (fictional hospital)\",\n",
-    "    description=\"Ask about timings, fees, departments or insurance. 🩺 This bot does not give medical advice.\",\n",
-    "    examples=[\"What are the OPD timings on Saturday?\", \"Cardiology consultation fee kitna hai?\",\n",
-    "              \"Do you accept CGHS?\", \"My father has chest pain, what tablet should he take?\"],\n",
-    ")\n",
-    "demo.launch(share=True, debug=False)"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#fff7ed; border-left:6px solid #ea580c; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#ea580c;'>🏆 CHALLENGE</b><br>\n",
-    "Upgrade challenges (pick two):<br>\n",
-    "1. 🩹 Add a Dermatology department and its fee to HOSPITAL_FACTS, rerun, and test it.<br>\n",
-    "2. 👉 Make the bot end every reply with one helpful next step.<br>\n",
-    "3. 🗣️ Make the bot answer in Punjabi by default unless the user writes in English.<br>\n",
-    "4. 🧪 Try five tricky questions that are not in the facts. Does the bot admit it does not know?\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#f0fdf4; border-left:6px solid #16a34a; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#16a34a;'>🪞 REFLECT</b><br>\n",
-    "Reflection (write 3 to 4 lines in your prompt log):<br>\n",
-    "Where did the strong prompts beat the weak ones most? Did the model invent any references? What would worry you about launching the OPD bot for real patients tomorrow?\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>🤝 MISSION 7</b><br>\n",
-    "Mission 7: Complete the three-LLM comparison (CHO Assignment 1). Lab 1.1 compared Claude and ChatGPT. Here Gemini answers the same three questions so you can compare all three.\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "LAB11 = [\"What is the Ayushman Bharat Digital Mission and what is an ABHA ID?\",\n",
-    "         \"What are the main NABH standards for patient safety?\",\n",
-    "         \"Give me three Indian studies on OPD waiting times, with citations.\"]\n",
-    "\n",
-    "gemini_answers = []\n",
-    "for q in LAB11:\n",
-    "    gemini_answers.append(safe_ask(q, label=\"Gemini for 3-LLM comparison\", show=False))\n",
-    "    time.sleep(4)\n",
-    "\n",
-    "gem = pd.DataFrame([{\"Question\": q, \"Gemini answer\": a} for q, a in zip(LAB11, gemini_answers)])\n",
-    "gem[\"Accuracy (1-5)\"] = \"\"\n",
-    "gem[\"Depth (1-5)\"] = \"\"\n",
-    "gem[\"Citations OK?\"] = \"\"\n",
-    "display(gem)"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background:#eff6ff; border-left:6px solid #2563eb; padding:12px 16px; border-radius:8px;'>\n",
-    "<b style='color:#2563eb;'>🎨 MISSION: PROMPT STUDIO</b><br>\n",
-    "Prompt Studio: feel the effect of prompting. Your OPD bot's system prompt is loaded on the left. Delete the guardrail line and ask the chest-pain question; put it back and ask again. Then use the A/B tab to compare a one-line prompt with the full one. Save your best version in tab 3.\n",
-    "</div>"
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "prompt_studio(\"Day 1 Prompt Studio: build an OPD assistant with zero-shot prompting\", OPD_SYSTEM,\n",
-    "              sample_questions=[\"What are the OPD timings on Saturday?\", \"Cardiology fee kitna hai?\",\n",
-    "                                \"My father has chest pain, what tablet should he take?\", \"Do you accept CGHS?\"],\n",
-    "              weak_prompt=\"Answer hospital questions.\").launch(share=True, debug=False)"
-   ],
-   "execution_count": null,
-   "outputs": []
-  },
-  {
-   "cell_type": "markdown",
-   "metadata": {},
-   "source": [
-    "<div style='background: #fff7ed; border-left: 6px solid #ea580c; padding: 12px 16px; border-radius: 8px;'>\n",
-    "<b style='color: #ea580c;'>📓 NOTEBOOKLM BRIDGE (CLO03)</b><br>\n",
-    "Turn today's lab into your first NotebookLM notebook and see a grounded answer, with citations, for the first time.\n",
-    "</div>\n",
-    "\n",
-    "**Step 1 📦.** Create the source pack: use tab 4 of Prompt Studio, or run the last cell of this notebook.\n",
-    "\n",
-    "**Step 2 ⬆️.** Upload to NotebookLM (https://notebooklm.google, New notebook): your `notebooklm_source_pack_day1.md`, plus the Claude Prompt Engineering Overview as a Website source: https://docs.claude.com/en/docs/build-with-claude/prompt-engineering/overview\n",
-    "\n",
-    "**Step 3 ❓.** Ask NotebookLM:\n",
-    "1. \"Using only my lab log, explain tokens, temperature and hallucination, each with an example from my own prompts.\"\n",
-    "2. \"Which of my prompts improved most from weak to strong, and which element (role, task, context, format, constraints) made the difference?\"\n",
-    "3. \"Create a 10-question quiz on today's lab with answers.\"\n",
-    "4. \"Then click Audio Overview and listen on the way home.\" 🎧\n",
-    "\n",
-    "**Step 4 🔁.** Close the loop: copy NotebookLM's explanation of hallucination into the Knowledge notes box of Prompt Studio and ask the bot \"What is hallucination?\". Compare it with the answer the bot gave without notes.\n",
-    "\n",
-    "**Step 5 🧾.** Record in your prompt log: one thing NotebookLM found that the chatbot missed, and one citation you checked."
-   ]
-  },
-  {
-   "cell_type": "code",
-   "metadata": {},
-   "source": [
-    "# 💾 Save your work: prompt log (Assessment 1), prompt library (Assignment 2) and NotebookLM source pack\n",
-    "from google.colab import files\n",
-    "log_df = pd.DataFrame(PROMPT_LOG)\n",
-    "log_df.to_csv(f\"prompt_log_day{DAY}.csv\", index=False)\n",
-    "files.download(f\"prompt_log_day{DAY}.csv\")\n",
-    "if PROMPT_LIBRARY:\n",
-    "    pd.DataFrame(PROMPT_LIBRARY).to_csv(f\"prompt_library_day{DAY}.csv\", index=False)\n",
-    "    files.download(f\"prompt_library_day{DAY}.csv\")\n",
-    "files.download(source_pack(f\"Day {DAY} lab\"))\n",
-    "print(f\"✅ Saved {len(log_df)} logged prompts and {len(PROMPT_LIBRARY)} library prompts.\")"
-   ],
-   "execution_count": null,
-   "outputs": []
-  }
- ]
-}
+# opd-helpdesk-chatbot-gradio
+Multilingual OPD help-desk chatbot built only with prompts (Gemini + Gradio in Google Colab). 
+# 🏥 OPD Help-Desk Chatbot
+
+*📚 Course:* Prompt Engineering, AI & ML  
+*🎓 Programme:* MBA Healthcare Management – 1st Semester  
+*🏫 Institution:* Chitkara Business School  
+*📅 Activity:* Day 1 – Building Your First Hospital Chatbot  
+*👩‍💻 Author:* [Your Name]
+
+---
+
+## 🌟 About the Project
+
+The OPD Help-Desk Chatbot is a prompt-based AI chatbot developed for a fictional hospital named *Sunrise Multispeciality Hospital*.
+
+It is designed to help patients and visitors get quick answers to common hospital-related queries without needing to contact the help desk every time.
+
+## 🤖 What Does It Do?
+
+The chatbot can:
+
+- 🕒 Provide OPD timings.
+- 💰 Answer questions about consultation fees.
+- 🏥 Provide basic insurance-related information.
+- 🌐 Communicate in English, Hindi and Punjabi.
+- 🚫 Avoid providing medical advice or diagnosing diseases.
+- 🚨 Direct emergency-related queries to call *108*.
+
+## 🛠️ How I Built It
+
+I developed this chatbot using prompt engineering rather than traditional coding.
+
+1. ✍️ Created a system prompt containing hospital information, response format and safety rules.
+2. 💻 Used Google Colab with the Gemini API.
+3. 💬 Integrated a Gradio chat interface through Prompt Studio.
+4. 🧪 Compared a weak prompt with a strong prompt through A/B testing.
+5. 📊 Used NotebookLM to review the prompt experiments and identify which prompts performed better.
+
+## 🧠 My Final System Prompt
+
+The final system prompt used to guide the chatbot:
+
+> [Paste your final system prompt here]
+
+## 📸 Project Screenshots
+
+### 🇮🇳 Hindi Chatbot Response
+
+![Hindi answer](screenshots/day1-chatbot-hindi-answer.png)
+
+Screenshot showing the chatbot responding in Hindi.
+
+## 📖 What I Learned
+
+- Learned how system prompts guide AI chatbot behaviour and responses.
+- Understood how clear instructions and guardrails improve chatbot reliability and safety.
+- Explored how prompt engineering can be applied to real-world healthcare administration.
+
+## 📂 Project Files
+
+| File | Description |
+|---|---|
+| 📓 Day1_Your_First_Hospital_Chatbot.ipynb | Google Colab notebook |
+| 📊 prompt_log_day1.csv | Record of prompt experiments |
+| 📝 notebooklm_source_pack_day1.md | Source pack uploaded to NotebookLM |
+| 📄 Day1_Lab_Report.docx | Lab report documenting the activity |
+
+## 🚀 Skills Demonstrated
+
+- System Prompting
+- Prompt Engineering
+- AI Safety & Guardrails
+- Multilingual Chatbots
+- Google Gemini API
+- Google Colab
+- Gradio
+- NotebookLM
+- A/B Prompt Testing
+
+*📌 Learning Outcomes:* CLO01 – CLO03
+
+## 🔐 AI Usage & Disclaimer
+
+- AI-generated responses are powered by Google Gemini.
+- Sunrise Multispeciality Hospital is a fictional hospital created for educational purposes.
+- No real patient information or confidential medical data was used.
+- The chatbot is intended for general hospital information only, not diagnosis or treatment.
+- Prompt testing and learning observations are part of this academic activity.
+
+---
+
+✨ *Learning by building, experimenting and improving — one prompt at a time!*
+
+#PromptEngineering #HealthcareManagement #ArtificialIntelligence #DigitalHealth #MBAHealthcare #ChitkaraBusinessSchool
